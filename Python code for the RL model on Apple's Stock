@@ -1,0 +1,494 @@
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.optim as optim
+import torch.nn.functional as F
+import alpaca_trade_api as tradeapi
+from datetime import datetime
+import matplotlib.pyplot as plt
+from collections import deque
+import warnings
+import os
+
+warnings.filterwarnings('ignore')
+
+#gpu
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+print(f"Using device: {device}")
+if torch.cuda.is_available():
+    print(f"GPU: {torch.cuda.get_device_name(0)}")
+    print(f"GPU Memory: {torch.cuda.get_device_properties(0).total_memory / 1024**3:.1f}GB")
+    torch.backends.cudnn.benchmark = True
+
+#alpaca api
+#fill in your api, secret, and base url from alpaca (it is free)
+API_KEY = ""
+SECRET_KEY = ""
+BASE_URL = ""
+api = tradeapi.REST(API_KEY, SECRET_KEY, BASE_URL)
+
+class FixedStockTradingEnv:
+    def __init__(self, data_file="AAPL_daily_2019_to_2025.csv", initial_cash=10000, window_size=30):
+        self.df = pd.read_csv(data_file, index_col="timestamp", parse_dates=True)
+        self.df = self.df[["open", "high", "low", "close", "volume"]].dropna()
+        
+        self._add_technical_indicators()
+        
+        self.window_size = window_size
+        self.initial_cash = initial_cash
+        self.transaction_cost = 0.001
+        self.max_position = 1.0
+        
+        split_idx = int(len(self.df) * 0.8)
+        self.train_data = self.df[:split_idx]
+        self.test_data = self.df[split_idx:]
+        self.current_data = self.train_data
+        self.is_training = True
+        
+        self.benchmark_start_price = None
+        self.position_history = []
+        self.reset()
+
+    def _add_technical_indicators(self):
+        self.df['sma_5'] = self.df['close'].rolling(5).mean()
+        self.df['sma_20'] = self.df['close'].rolling(20).mean()
+        self.df['sma_50'] = self.df['close'].rolling(50).mean()
+        
+        delta = self.df['close'].diff()
+        gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
+        loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
+        rs = gain / (loss + 1e-8)
+        self.df['rsi'] = 100 - (100 / (1 + rs))
+        
+        exp1 = self.df['close'].ewm(span=12).mean()
+        exp2 = self.df['close'].ewm(span=26).mean()
+        self.df['macd'] = exp1 - exp2
+        self.df['macd_signal'] = self.df['macd'].ewm(span=9).mean()
+        
+        self.df['bb_middle'] = self.df['close'].rolling(20).mean()
+        self.df['bb_std'] = self.df['close'].rolling(20).std()
+        self.df['bb_upper'] = self.df['bb_middle'] + (self.df['bb_std'] * 2)
+        self.df['bb_lower'] = self.df['bb_middle'] - (self.df['bb_std'] * 2)
+        
+        bb_range = self.df['bb_upper'] - self.df['bb_lower']
+        self.df['bb_position'] = np.where(bb_range > 1e-8,
+                                         (self.df['close'] - self.df['bb_lower']) / bb_range,
+                                         0.5)
+        
+        self.df['volume_sma'] = self.df['volume'].rolling(20).mean()
+        self.df['volume_ratio'] = self.df['volume'] / (self.df['volume_sma'] + 1e-8)
+        
+        self.df['momentum_1'] = self.df['close'].pct_change(1)
+        self.df['momentum_5'] = self.df['close'].pct_change(5)
+        self.df['momentum_10'] = self.df['close'].pct_change(10)
+        
+        self.df['volatility'] = self.df['close'].pct_change().rolling(20).std()
+        
+        self.df = self.df.fillna(method='bfill').fillna(method='ffill')
+
+    def set_mode(self, training=True):
+        self.is_training = training
+        self.current_data = self.train_data if training else self.test_data
+        self.reset()
+
+    def reset(self):
+        self.current_step = max(self.window_size, 50)
+        self.cash = self.initial_cash
+        self.position = 0.0
+        self.shares = 0
+        self.net_worth = self.initial_cash
+        self.trade_history = []
+        self.portfolio_history = [self.initial_cash]
+        self.position_history = []
+        
+        if self.current_step < len(self.current_data):
+            self.benchmark_start_price = self.current_data.iloc[self.current_step]["close"]
+        
+        if self.current_step >= len(self.current_data):
+            self.current_step = max(self.window_size, 50)
+        
+        return self._get_state()
+
+    def step(self, action):
+        if self.current_step >= len(self.current_data) - 1:
+            return self._get_state(), 0, True
+        
+        current_price = self.current_data.iloc[self.current_step]["close"]
+        
+        target_position = np.clip(action, -self.max_position, self.max_position)
+        target_shares = int(target_position * self.net_worth / current_price) if current_price > 0 else 0
+        shares_to_trade = target_shares - self.shares
+        
+        reward = 0
+        if abs(shares_to_trade) >= 1:
+            trade_value = abs(shares_to_trade) * current_price
+            transaction_cost = trade_value * self.transaction_cost
+            
+            if shares_to_trade > 0:
+                total_cost = trade_value + transaction_cost
+                if total_cost <= self.cash:
+                    self.shares += shares_to_trade
+                    self.cash -= total_cost
+                    self.trade_history.append({'step': self.current_step, 'action': 'buy'})
+                    reward += 0.001
+            else:
+                if abs(shares_to_trade) <= self.shares:
+                    proceeds = trade_value - transaction_cost
+                    self.shares += shares_to_trade
+                    self.cash += proceeds
+                    self.trade_history.append({'step': self.current_step, 'action': 'sell'})
+                    reward += 0.001
+        
+        self.net_worth = self.cash + self.shares * current_price
+        self.position = (self.shares * current_price) / self.net_worth if self.net_worth > 0 else 0
+        self.portfolio_history.append(self.net_worth)
+        self.position_history.append(self.position)
+        
+        if self.benchmark_start_price and self.benchmark_start_price > 0:
+            portfolio_return = (self.net_worth - self.initial_cash) / self.initial_cash
+            benchmark_return = (current_price - self.benchmark_start_price) / self.benchmark_start_price
+            
+            excess_return = portfolio_return - benchmark_return
+            # --- CHANGE 1: BIGGER REWARD ---
+            reward += excess_return * 20
+            
+            if portfolio_return > 0:
+                reward += portfolio_return * 10
+            
+            if len(self.portfolio_history) > 1:
+                peak = max(self.portfolio_history)
+                current_dd = (peak - self.net_worth) / peak if peak > 0 else 0
+                if current_dd > 0.1:
+                    # --- CHANGE 2: SMALLER PENALTY ---
+                    reward -= current_dd * 3
+        
+        if abs(self.position) > 0.1:
+            reward += 0.01
+        
+        self.current_step += 1
+        done = self.current_step >= len(self.current_data) - 1
+        
+        return self._get_state(), reward, done
+
+    def _get_state(self):
+        if self.current_step >= len(self.current_data):
+            return np.zeros(18, dtype=np.float32)
+        
+        current_row = self.current_data.iloc[self.current_step]
+        close_price = current_row["close"]
+        features = []
+        
+        sma_5 = current_row.get('sma_5', close_price)
+        sma_20 = current_row.get('sma_20', close_price)
+        sma_50 = current_row.get('sma_50', close_price)
+        
+        features.extend([
+            (close_price / sma_5 - 1) if sma_5 > 0 else 0,
+            (close_price / sma_20 - 1) if sma_20 > 0 else 0,
+            (close_price / sma_50 - 1) if sma_50 > 0 else 0
+        ])
+        
+        features.append(np.clip(current_row.get('rsi', 50) / 100.0, 0, 1))
+        features.append(np.clip((current_row.get('macd', 0) / close_price if close_price > 0 else 0), -0.1, 0.1) * 10)
+        features.append(np.clip(current_row.get('bb_position', 0.5), 0, 1))
+        features.append(np.clip(current_row.get('volume_ratio', 1.0) / 5, 0, 1))
+        
+        features.extend([
+            np.clip(current_row.get('momentum_1', 0), -0.1, 0.1) * 10,
+            np.clip(current_row.get('momentum_5', 0), -0.2, 0.2) * 5,
+            np.clip(current_row.get('momentum_10', 0), -0.3, 0.3) * 3.33
+        ])
+        
+        features.extend([
+            np.clip(self.position, -1, 1),
+            np.clip(self.cash / self.initial_cash - 1, -1, 1),
+            np.clip(self.net_worth / self.initial_cash - 1, -2, 2),
+            np.clip(len(self.trade_history) / 50.0, 0, 1)
+        ])
+        
+        volatility = current_row.get('volatility', 0)
+        features.append(np.clip(volatility * 20, 0, 1) if not pd.isna(volatility) else 0)
+        
+        if len(self.portfolio_history) >= 5:
+            recent_returns = np.diff(self.portfolio_history[-5:]) / np.array(self.portfolio_history[-5:-1])
+            recent_returns = recent_returns[~np.isnan(recent_returns)]
+            if len(recent_returns) > 0:
+                features.extend([
+                    np.clip(np.mean(recent_returns) * 100, -1, 1),
+                    np.clip(np.std(recent_returns) * 100, 0, 1)
+                ])
+            else:
+                features.extend([0, 0])
+        else:
+            features.extend([0, 0])
+        
+        if self.benchmark_start_price and self.benchmark_start_price > 0:
+            benchmark_return = (close_price - self.benchmark_start_price) / self.benchmark_start_price
+            portfolio_return = (self.net_worth - self.initial_cash) / self.initial_cash
+            features.append(np.clip(portfolio_return - benchmark_return, -1, 1))
+        else:
+            features.append(0)
+        
+        return np.array(features[:18], dtype=np.float32)
+
+class ImprovedPolicyNetwork(nn.Module):
+    def __init__(self, state_size, hidden_size=768):
+        super().__init__()
+        self.shared = nn.Sequential(
+            nn.Linear(state_size, hidden_size),
+            nn.BatchNorm1d(hidden_size),
+            nn.ReLU(),
+            nn.Dropout(0.3),
+            nn.Linear(hidden_size, hidden_size),
+            nn.BatchNorm1d(hidden_size),
+            nn.ReLU(),
+            nn.Dropout(0.3),
+            nn.Linear(hidden_size, hidden_size // 2),
+            nn.ReLU(),
+            nn.Dropout(0.2)
+        )
+        self.policy_alpha = nn.Sequential(nn.Linear(hidden_size // 2, 64), nn.ReLU(), nn.Linear(64, 1), nn.Softplus())
+        self.policy_beta = nn.Sequential(nn.Linear(hidden_size // 2, 64), nn.ReLU(), nn.Linear(64, 1), nn.Softplus())
+        self.value_head = nn.Sequential(nn.Linear(hidden_size // 2, 64), nn.ReLU(), nn.Linear(64, 1))
+        self.apply(self._init_weights)
+
+    def _init_weights(self, m):
+        if isinstance(m, nn.Linear):
+            torch.nn.init.xavier_uniform_(m.weight)
+            if m.bias is not None:
+                torch.nn.init.zeros_(m.bias)
+
+    def forward(self, x):
+        if x.dim() == 1:
+            x = x.unsqueeze(0)
+            squeeze_output = True
+        else:
+            squeeze_output = False
+            
+        shared_out = self.shared(x)
+        alpha = self.policy_alpha(shared_out) + 1.0
+        beta = self.policy_beta(shared_out) + 1.0
+        value = self.value_head(shared_out)
+        
+        if squeeze_output:
+            return alpha.squeeze(0), beta.squeeze(0), value.squeeze(0)
+        return alpha, beta, value
+
+    def get_action_and_log_prob(self, state):
+        state = torch.FloatTensor(state).to(device) if not isinstance(state, torch.Tensor) else state.to(device)
+        alpha, beta, value = self.forward(state)
+        dist = torch.distributions.Beta(alpha, beta)
+        action_01 = dist.sample()
+        action = 2 * action_01 - 1
+        log_prob = dist.log_prob(action_01).sum(-1) - np.log(2)
+        return action, log_prob, value
+
+def evaluate_model(env, model, num_episodes=10):
+    model.eval()
+    env.set_mode(training=False)
+    all_metrics = {'returns': [], 'sharpe_ratios': [], 'max_drawdowns': [], 'benchmark_returns': [], 'win_rates': []}
+    
+    with torch.no_grad():
+        for _ in range(num_episodes):
+            state = env.reset()
+            done = False
+            portfolio_values = [env.net_worth]
+            wins, total_trades = 0, 0
+            
+            while not done:
+                state_tensor = torch.FloatTensor(state).unsqueeze(0).to(device)
+                alpha, beta, _ = model(state_tensor)
+                
+                action_01 = (alpha - 1) / (alpha + beta - 2) if alpha > 1 and beta > 1 else alpha / (alpha + beta)
+                action_value = (2 * action_01 - 1).cpu().item()
+                
+                prev_net_worth = env.net_worth
+                prev_trade_count = len(env.trade_history)
+                state, _, done = env.step(action_value)
+                
+                if len(env.trade_history) > prev_trade_count:
+                    total_trades += 1
+                    if env.net_worth > prev_net_worth:
+                        wins += 1
+                
+                portfolio_values.append(env.net_worth)
+            
+            if len(portfolio_values) > 1:
+                all_metrics['returns'].append((portfolio_values[-1] - env.initial_cash) / env.initial_cash)
+                if env.benchmark_start_price and env.benchmark_start_price > 0:
+                    current_price = env.current_data.iloc[env.current_step - 1]["close"]
+                    all_metrics['benchmark_returns'].append((current_price - env.benchmark_start_price) / env.benchmark_start_price)
+                
+                daily_returns = np.diff(portfolio_values) / portfolio_values[:-1]
+                daily_returns = daily_returns[~np.isnan(daily_returns)]
+                
+                sharpe = (np.mean(daily_returns) / (np.std(daily_returns) + 1e-8)) * np.sqrt(252) if len(daily_returns) > 1 else 0
+                all_metrics['sharpe_ratios'].append(sharpe)
+                
+                peak = np.maximum.accumulate(portfolio_values)
+                all_metrics['max_drawdowns'].append(np.max((peak - portfolio_values) / peak))
+                all_metrics['win_rates'].append(wins / total_trades if total_trades > 0 else 0)
+    
+    env.set_mode(training=True)
+    model.train()
+    
+    mean_results = {f'mean_{k[:-1]}': np.mean(v) for k, v in all_metrics.items() if v}
+    if 'mean_return' in mean_results and 'mean_benchmark_return' in mean_results:
+        mean_results['excess_return'] = mean_results['mean_return'] - mean_results['mean_benchmark_return']
+    mean_results['mean_sharpe_ratio'] = np.mean(all_metrics.get('sharpe_ratios', [0]))
+    mean_results['mean_max_drawdown'] = np.mean(all_metrics.get('max_drawdowns', [0]))
+    mean_results['mean_win_rate'] = np.mean(all_metrics.get('win_rates', [0]))
+    return mean_results
+
+def train_improved_model():
+    try:
+        bars = api.get_bars("AAPL", timeframe="1D", start="2019-01-01", end="2025-07-30", adjustment='all').df
+        bars.to_csv("AAPL_daily_2019_to_2025.csv")
+        print("Data fetched and saved!")
+    except Exception as e:
+        print(f"Using existing data file. Error: {e}")
+    
+    env = FixedStockTradingEnv(data_file="AAPL_daily_2019_to_2025.csv")
+    state_size = len(env._get_state())
+    model = ImprovedPolicyNetwork(state_size).to(device)
+    optimizer = optim.AdamW(model.parameters(), lr=5e-5, weight_decay=1e-4)
+    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, patience=50, factor=0.8)
+    
+    print(f"State size: {state_size}, Model parameters: {sum(p.numel() for p in model.parameters()):,}")
+    
+    num_episodes = 2000
+    gamma = 0.99
+    # --- CHANGE 3: INCREASED ENTROPY BONUS ---
+    entropy_coef = 0.05
+    episode_returns, best_return = [], -float('inf')
+    no_improve_count = 0
+    
+    print("Starting training...")
+    if torch.cuda.is_available(): torch.cuda.empty_cache()
+    
+    for episode in range(num_episodes):
+        state = env.reset()
+        states, actions, rewards, log_probs, values, entropies = [], [], [], [], [], []
+        done = False
+        
+        model.eval()
+        with torch.no_grad():
+            while not done:
+                state_tensor = torch.FloatTensor(state).unsqueeze(0).to(device)
+                action, log_prob, value = model.get_action_and_log_prob(state_tensor)
+                
+                alpha, beta, _ = model(state_tensor)
+                entropy = torch.distributions.Beta(alpha, beta).entropy().sum()
+                
+                next_state, reward, done = env.step(action.cpu().item())
+                
+                states.append(state)
+                actions.append(action.cpu().item())
+                rewards.append(reward)
+                log_probs.append(log_prob.cpu().item())
+                values.append(value.cpu().item())
+                entropies.append(entropy.cpu().item())
+                state = next_state
+        
+        if len(rewards) < 10: continue
+            
+        model.train()
+
+        returns, discounted_sum = [], 0
+        for r in reversed(rewards):
+            discounted_sum = r + gamma * discounted_sum
+            returns.insert(0, discounted_sum)
+        
+        returns = np.array(returns)
+        returns = (returns - returns.mean()) / (returns.std() + 1e-8)
+        
+        advantages = returns - np.array(values)
+        advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+        
+        states_tensor = torch.FloatTensor(np.array(states)).to(device)
+        log_probs_tensor = torch.FloatTensor(log_probs).to(device)
+        returns_tensor = torch.FloatTensor(returns).to(device)
+        advantages_tensor = torch.FloatTensor(advantages).to(device)
+        
+        _, _, new_values = model(states_tensor)
+        
+        policy_loss = -(log_probs_tensor * advantages_tensor).mean()
+        value_loss = F.mse_loss(new_values.squeeze(), returns_tensor)
+        entropy_loss = -torch.FloatTensor(entropies).mean()
+        
+        total_loss = policy_loss + 0.5 * value_loss + entropy_coef * entropy_loss
+        
+        optimizer.zero_grad()
+        total_loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 0.5)
+        optimizer.step()
+        
+        episode_returns.append((env.net_worth - env.initial_cash) / env.initial_cash)
+        
+        if len(episode_returns) >= 20: scheduler.step(-np.mean(episode_returns[-20:]))
+        
+        if (episode + 1) % 50 == 0:
+            eval_results = evaluate_model(env, model, num_episodes=5)
+            print(f"\nEpisode {episode + 1}/{num_episodes}")
+            print(f"  Training Return: {episode_returns[-1]:.2%}")
+            print(f"  Test Return: {eval_results.get('mean_return', 0):.2%}, Benchmark: {eval_results.get('mean_benchmark_return', 0):.2%}, Excess: {eval_results.get('excess_return', 0):.2%}")
+            print(f"  Sharpe: {eval_results.get('mean_sharpe_ratio', 0):.2f}, Max DD: {eval_results.get('mean_max_drawdown', 0):.2%}, Win Rate: {eval_results.get('mean_win_rate', 0):.2%}")
+            
+            current_excess_return = eval_results.get('excess_return', -float('inf'))
+            if current_excess_return > best_return:
+                best_return = current_excess_return
+                torch.save({'model_state_dict': model.state_dict()}, "best_policy_network.pth")
+                print(f"  New best model saved! Excess Return: {best_return:.2%}")
+                no_improve_count = 0
+            else:
+                no_improve_count += 50
+                if no_improve_count >= 200:
+                    print("Early stopping triggered.")
+                    break
+    
+    print("\nTraining completed!")
+    return model
+
+def live_trading_simulation(model_path="best_policy_network.pth"):
+    env = FixedStockTradingEnv(data_file="AAPL_daily_2019_to_2025.csv")
+    state_size = len(env._get_state())
+    model = ImprovedPolicyNetwork(state_size).to(device)
+    try:
+        checkpoint = torch.load(model_path, map_location=device)
+        model.load_state_dict(checkpoint['model_state_dict'])
+        print(f"Loaded trained model successfully from {model_path}!")
+        model.eval()
+    except Exception as e:
+        print(f"Could not load model: {e}. Please train first.")
+        return
+    
+    env.set_mode(training=False)
+    state = env.reset()
+    done = False
+    print(f"\nStarting live simulation with ${env.initial_cash:,.2f}...")
+    
+    with torch.no_grad():
+        while not done:
+            state_tensor = torch.FloatTensor(state).unsqueeze(0).to(device)
+            alpha, beta, _ = model(state_tensor)
+            action_01 = (alpha - 1) / (alpha + beta - 2) if alpha > 1 and beta > 1 else alpha / (alpha + beta)
+            action_value = (2 * action_01 - 1).cpu().item()
+            state, _, done = env.step(action_value)
+    
+    print("Simulation Complete.")
+    print(f"Final Portfolio Value: ${env.net_worth:,.2f}")
+    final_return = (env.net_worth - env.initial_cash) / env.initial_cash
+    print(f"Total Return: {final_return:.2%}")
+    # Optional: Plot position history
+    plt.figure(figsize=(10, 5))
+    plt.plot(env.position_history)
+    plt.title('Position History During Simulation')
+    plt.xlabel('Steps')
+    plt.ylabel('Position')
+    plt.show()
+
+
+if __name__ == "__main__":
+    model = train_improved_model()
+    live_trading_simulation()
